@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"log"
+	"io"
 	"net/http"
 	"os"
+	"time"
 )
 
+// Function is the contract every check implements. The map must carry a
+// "result" — either a bool, or an HTTP-style status code — and may carry an
+// "error" or "message" string explaining a failure.
 type Function func() map[string]interface{}
 
 type check struct {
@@ -18,28 +22,149 @@ type check struct {
 
 var checks []check
 
+// verdict is the wire contract the LMS grades on. It is deliberately the shape
+// lms-task-service's check.EvaluateCheckOutput already parses, so an external
+// check is indistinguishable from an in-lab one to the grader.
+type verdict struct {
+	Checks []checkResult `json:"checks"`
+}
+
+type checkResult struct {
+	Name    string `json:"name"`
+	Passed  bool   `json:"passed"`
+	Message string `json:"message,omitempty"`
+}
+
+// NewCheck registers a check. Its announcement goes to stderr: stdout is
+// reserved for the verdict.
 func NewCheck(name string, function Function) {
-	fmt.Println("New check: " + name)
+	fmt.Fprintln(os.Stderr, "New check: "+name)
 	checks = append(checks, check{name: name, function: function})
 }
 
+// callbackTimeout bounds the delivery POST. The original used
+// http.DefaultClient, which has none, so a callback that accepted the
+// connection and never answered hung the check indefinitely.
+const callbackTimeout = 30 * time.Second
+
+func defaultClient() *http.Client { return &http.Client{Timeout: callbackTimeout} }
+
+// RegisterChecks runs the check named by CHECK_ACTION, writes its verdict to
+// stdout, and exits non-zero if the check could not be run or its verdict
+// could not be delivered.
+//
+// The exit status matters: the original returned 0 when CHECK_ACTION matched
+// nothing, so a typo was indistinguishable from a check that ran and passed.
 func RegisterChecks() {
-	fmt.Println("registering checks")
-	for _, check := range checks {
-		if check.name == os.Getenv("CHECK_ACTION") {
-			fmt.Println("Performing check: " + check.name)
-			postBody, _ := json.Marshal(check.function())
-			requestBody := bytes.NewBuffer(postBody)
-			fmt.Println("making request to: " + os.Getenv("CHECK_CALLBACK_URL"))
-			fmt.Println("with body: \n" + string(postBody))
-			resp, err := http.Post(os.Getenv("CHECK_CALLBACK_URL"), "application/json", requestBody)
-			if err != nil {
-				log.Fatalf("An Error Occured %v", err)
-			}
-			if resp.StatusCode != 200 {
-				log.Fatalf("An Error Occured making the request. it returned a non 200 statuscode")
-			}
-			defer resp.Body.Close()
+	if err := run(os.Stdout, os.Stderr, checks, os.Getenv, defaultClient()); err != nil {
+		fmt.Fprintln(os.Stderr, "check failed: "+err.Error())
+		os.Exit(1)
+	}
+}
+
+// run is RegisterChecks with its I/O, registry, environment and HTTP client
+// injected, so every branch is reachable from a test.
+//
+// stdout carries the verdict and nothing else — a caller parses it, and the
+// original interleaved narration with the payload on the same stream. Every
+// human-readable line goes to stderr, the same split lab/check uses.
+func run(stdout, stderr io.Writer, registry []check, getenv func(string) string, client *http.Client) error {
+	action := getenv("CHECK_ACTION")
+	fmt.Fprintln(stderr, "registering checks")
+
+	var fn Function
+	for _, c := range registry {
+		if c.name == action {
+			fn = c.function
+			break
 		}
 	}
+	if fn == nil {
+		// No verdict on stdout, deliberately. A misconfigured action is an
+		// error state, not a failed check; an empty stdout makes the grader
+		// report an error rather than recording a student failure.
+		return fmt.Errorf("no check named %q is registered", action)
+	}
+
+	fmt.Fprintln(stderr, "performing check: "+action)
+	raw := fn()
+
+	// Echo the handler's full output to stderr for diagnostics. The verdict
+	// carries only name/passed/message, so this is where the detail lives —
+	// and marshalling it here is what catches a handler returning something
+	// unencodable, which the original discarded with `postBody, _ :=`.
+	diag, err := json.Marshal(raw)
+	if err != nil {
+		return fmt.Errorf("check %q returned an unmarshalable result: %w", action, err)
+	}
+	fmt.Fprintln(stderr, "check returned: "+string(diag))
+
+	passed, message, err := interpret(raw)
+	if err != nil {
+		return fmt.Errorf("check %q: %w", action, err)
+	}
+
+	body, err := writeVerdict(stdout, checkResult{Name: action, Passed: passed, Message: message})
+	if err != nil {
+		return err
+	}
+
+	url := getenv("CHECK_CALLBACK_URL")
+	if url == "" {
+		fmt.Fprintln(stderr, "no CHECK_CALLBACK_URL set; verdict left on stdout only")
+		return nil
+	}
+	return deliver(stderr, client, url, body)
+}
+
+// interpret maps a handler's map onto a pass/fail verdict. Two result shapes
+// exist in the estate: a bool, and an HTTP-style status code — adapting both
+// here means a service does not have to change to become gradeable.
+func interpret(raw map[string]interface{}) (passed bool, message string, err error) {
+	if s, ok := raw["error"].(string); ok {
+		message = s
+	} else if s, ok := raw["message"].(string); ok {
+		message = s
+	}
+
+	switch v := raw["result"].(type) {
+	case bool:
+		return v, message, nil
+	case int:
+		return v >= 200 && v < 300, message, nil
+	case int64:
+		return v >= 200 && v < 300, message, nil
+	case float64: // a result that has been through JSON arrives as float64
+		return v >= 200 && v < 300, message, nil
+	default:
+		return false, "", fmt.Errorf(`result is %T, want a bool or a status code`, raw["result"])
+	}
+}
+
+func writeVerdict(w io.Writer, r checkResult) ([]byte, error) {
+	body, err := json.Marshal(verdict{Checks: []checkResult{r}})
+	if err != nil {
+		return nil, fmt.Errorf("encoding the verdict: %w", err)
+	}
+	fmt.Fprintln(w, string(body))
+	return body, nil
+}
+
+// deliver POSTs the verdict. It runs after the verdict is already on stdout, so
+// a delivery failure reports an error without discarding a correct result —
+// the original's log.Fatalf threw the answer away.
+func deliver(stderr io.Writer, client *http.Client, url string, body []byte) error {
+	fmt.Fprintln(stderr, "delivering verdict to "+url)
+	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("delivering the verdict to %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+
+	// Any 2xx. The original accepted only 200, so a receiver answering 201 or
+	// 202 looked like a failure.
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("callback %s answered %s", url, resp.Status)
+	}
+	return nil
 }
