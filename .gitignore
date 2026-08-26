@@ -17,3 +17,6 @@ bin/
 *.test
 
 .DS_Store
+
+# Coverage profile, written by the test command CI runs (added with that CI).
+coverage.out
