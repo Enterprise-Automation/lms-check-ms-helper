@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -29,10 +30,23 @@ type verdict struct {
 	Checks []checkResult `json:"checks"`
 }
 
+// checkResult mirrors lms-task-service's check.Check, including its two
+// distinct failure fields:
+//
+//   - Message is addressed to the STUDENT: guidance on a genuine failure.
+//   - Error is addressed to the MENTOR: the check could not be evaluated at
+//     all — a missing token, a rate limit, an unreachable host.
+//
+// Conflating them is the inversion check.Check's own comment warns about: a
+// missing netstat once told a student they had failed because the mentor chose
+// a Debian image. Passed is a pointer so it can be OMITTED on an errored
+// check, which by definition reached no verdict — EvaluateCheckOutput reads
+// error before passed for exactly that reason.
 type checkResult struct {
 	Name    string `json:"name"`
-	Passed  bool   `json:"passed"`
+	Passed  *bool  `json:"passed,omitempty"`
 	Message string `json:"message,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 // NewCheck registers a check. Its announcement goes to stderr: stdout is
@@ -99,12 +113,12 @@ func run(stdout, stderr io.Writer, registry []check, getenv func(string) string,
 	}
 	fmt.Fprintln(stderr, "check returned: "+string(diag))
 
-	passed, message, err := interpret(raw)
+	result, err := interpret(action, raw)
 	if err != nil {
 		return fmt.Errorf("check %q: %w", action, err)
 	}
 
-	body, err := writeVerdict(stdout, checkResult{Name: action, Passed: passed, Message: message})
+	body, err := writeVerdict(stdout, result)
 	if err != nil {
 		return err
 	}
@@ -117,27 +131,34 @@ func run(stdout, stderr io.Writer, registry []check, getenv func(string) string,
 	return deliver(stderr, client, url, body)
 }
 
-// interpret maps a handler's map onto a pass/fail verdict. Two result shapes
-// exist in the estate: a bool, and an HTTP-style status code — adapting both
-// here means a service does not have to change to become gradeable.
-func interpret(raw map[string]interface{}) (passed bool, message string, err error) {
-	if s, ok := raw["error"].(string); ok {
-		message = s
-	} else if s, ok := raw["message"].(string); ok {
-		message = s
+// interpret maps a handler's map onto one check result.
+//
+// An "error" wins outright: it means no verdict could be reached, so the
+// result carries the error and no passed field. Otherwise two result shapes
+// exist in the estate — a bool, and an HTTP-style status code — and adapting
+// both here means a service does not have to change to become gradeable.
+func interpret(name string, raw map[string]interface{}) (checkResult, error) {
+	if s, ok := raw["error"].(string); ok && strings.TrimSpace(s) != "" {
+		return checkResult{Name: name, Error: s}, nil
+	}
+
+	message, _ := raw["message"].(string)
+
+	passed := func(ok bool) (checkResult, error) {
+		return checkResult{Name: name, Passed: &ok, Message: message}, nil
 	}
 
 	switch v := raw["result"].(type) {
 	case bool:
-		return v, message, nil
+		return passed(v)
 	case int:
-		return v >= 200 && v < 300, message, nil
+		return passed(v >= 200 && v < 300)
 	case int64:
-		return v >= 200 && v < 300, message, nil
+		return passed(v >= 200 && v < 300)
 	case float64: // a result that has been through JSON arrives as float64
-		return v >= 200 && v < 300, message, nil
+		return passed(v >= 200 && v < 300)
 	default:
-		return false, "", fmt.Errorf(`result is %T, want a bool or a status code`, raw["result"])
+		return checkResult{}, fmt.Errorf(`result is %T, want a bool or a status code`, raw["result"])
 	}
 }
 

@@ -41,7 +41,7 @@ func TestStdoutCarriesOnlyTheVerdict(t *testing.T) {
 	}
 
 	v := decode(t, out.String())
-	if len(v.Checks) != 1 || v.Checks[0].Name != "disks" || !v.Checks[0].Passed {
+	if len(v.Checks) != 1 || v.Checks[0].Name != "disks" || v.Checks[0].Passed == nil || !*v.Checks[0].Passed {
 		t.Errorf("verdict = %+v, want one passing check named disks", v.Checks)
 	}
 	if errOut.Len() == 0 {
@@ -52,7 +52,7 @@ func TestStdoutCarriesOnlyTheVerdict(t *testing.T) {
 func TestFalseResultIsAFailedCheck(t *testing.T) {
 	var out, errOut bytes.Buffer
 	reg := []check{{name: "repo_exists", function: func() map[string]interface{} {
-		return map[string]interface{}{"result": false, "error": "no such repo"}
+		return map[string]interface{}{"result": false, "message": "create the repo first"}
 	}}}
 
 	if err := run(&out, &errOut, reg, env(map[string]string{"CHECK_ACTION": "repo_exists"}), http.DefaultClient); err != nil {
@@ -60,11 +60,62 @@ func TestFalseResultIsAFailedCheck(t *testing.T) {
 	}
 
 	v := decode(t, out.String())
-	if v.Checks[0].Passed {
-		t.Error("passed = true, want false")
+	if v.Checks[0].Passed == nil || *v.Checks[0].Passed {
+		t.Error("passed is not false")
 	}
-	if v.Checks[0].Message != "no such repo" {
-		t.Errorf("message = %q, want the handler's error text", v.Checks[0].Message)
+	if v.Checks[0].Message != "create the repo first" {
+		t.Errorf("message = %q, want the handler's student-facing message", v.Checks[0].Message)
+	}
+	if v.Checks[0].Error != "" {
+		t.Errorf("error = %q, want empty: this is a genuine failure, not an unevaluatable check", v.Checks[0].Error)
+	}
+}
+
+// A handler's "error" means the check could not be EVALUATED — a missing
+// token, a rate limit, an unreachable host. lms-task-service addresses that to
+// the MENTOR and refuses to render it as a student failure. Mapping it onto
+// "message" would tell a student "github returned 403", which is the exact
+// inversion check.Check's own comment warns about.
+func TestHandlerErrorBecomesAnErroredCheckNotAFailure(t *testing.T) {
+	var out, errOut bytes.Buffer
+	reg := []check{{name: "repo_exists", function: func() map[string]interface{} {
+		return map[string]interface{}{"result": false, "error": "CHECK_TOKEN is not set"}
+	}}}
+
+	if err := run(&out, &errOut, reg, env(map[string]string{"CHECK_ACTION": "repo_exists"}), http.DefaultClient); err != nil {
+		t.Fatalf("run() = %v, want nil", err)
+	}
+
+	v := decode(t, out.String())
+	if v.Checks[0].Error != "CHECK_TOKEN is not set" {
+		t.Errorf("error = %q, want the handler's error text", v.Checks[0].Error)
+	}
+	if v.Checks[0].Message != "" {
+		t.Errorf("message = %q, want empty: an unevaluatable check has nothing to tell the student", v.Checks[0].Message)
+	}
+}
+
+// EvaluateCheckOutput reads "error" BEFORE "passed" precisely because a check
+// that could not be evaluated carries no verdict. Emitting passed alongside
+// error would claim a verdict that does not exist.
+func TestAnErroredCheckCarriesNoPassedField(t *testing.T) {
+	var out, errOut bytes.Buffer
+	reg := []check{{name: "disks", function: func() map[string]interface{} {
+		return map[string]interface{}{"result": 502, "error": "host unreachable"}
+	}}}
+
+	if err := run(&out, &errOut, reg, env(map[string]string{"CHECK_ACTION": "disks"}), http.DefaultClient); err != nil {
+		t.Fatalf("run() = %v, want nil", err)
+	}
+
+	var probe struct {
+		Checks []map[string]json.RawMessage `json:"checks"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &probe); err != nil {
+		t.Fatalf("stdout did not parse: %v", err)
+	}
+	if _, present := probe.Checks[0]["passed"]; present {
+		t.Errorf("an errored check emitted a passed field: %s", out.String())
 	}
 }
 
@@ -90,7 +141,7 @@ func TestNumericResultIsReadAsAStatus(t *testing.T) {
 			if err := run(&out, &errOut, reg, env(map[string]string{"CHECK_ACTION": "disks"}), http.DefaultClient); err != nil {
 				t.Fatalf("run() = %v, want nil", err)
 			}
-			if got := decode(t, out.String()).Checks[0].Passed; got != tc.want {
+			if got := decode(t, out.String()).Checks[0].Passed; got == nil || *got != tc.want {
 				t.Errorf("passed = %v, want %v", got, tc.want)
 			}
 		})
@@ -145,7 +196,7 @@ func TestNoCallbackURLSkipsThePostAndSucceeds(t *testing.T) {
 	if err := run(&out, &errOut, reg, env(map[string]string{"CHECK_ACTION": "disks"}), client); err != nil {
 		t.Fatalf("run() = %v, want nil when no callback is configured", err)
 	}
-	if !decode(t, out.String()).Checks[0].Passed {
+	if p := decode(t, out.String()).Checks[0].Passed; p == nil || !*p {
 		t.Error("verdict missing or not passing")
 	}
 }
@@ -186,7 +237,7 @@ func TestCallbackFailureStillLeavesTheVerdictOnStdout(t *testing.T) {
 	if err == nil {
 		t.Fatal("run() = nil, want an error when delivery fails")
 	}
-	if !decode(t, out.String()).Checks[0].Passed {
+	if p := decode(t, out.String()).Checks[0].Passed; p == nil || !*p {
 		t.Error("the verdict was lost; it must reach stdout even when the POST fails")
 	}
 }
