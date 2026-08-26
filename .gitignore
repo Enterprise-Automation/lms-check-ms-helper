@@ -1,0 +1,19 @@
+# Credentials. Every check service built on this helper is configured entirely
+# through environment variables, so a stray .env is the whole credential set.
+# This file was missing until 2026-08-26 — the two check services got one on
+# 2026-08-24 and this repo was overlooked, which mattered more here than there:
+# this is the module they all import.
+*.env
+.env
+.secrets
+
+# Claude-facing docs — local dev context, not shipped
+CLAUDE.md
+guidance/
+
+# Go. No binary rule: this is a library (package checks, no main), so `go build`
+# produces nothing to ignore. `go test -c` output is covered by *.test.
+bin/
+*.test
+
+.DS_Store
