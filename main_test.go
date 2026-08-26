@@ -205,7 +205,7 @@ func TestCallbackReceivesTheVerdict(t *testing.T) {
 	var got []byte
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b := make([]byte, r.ContentLength)
-		r.Body.Read(b)
+		_, _ = r.Body.Read(b)
 		got = b
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -311,3 +311,24 @@ func TestDefaultClientHasATimeout(t *testing.T) {
 type roundTripperFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// failingWriter fails every write, standing in for a closed or full stdout.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("stdout is gone") }
+
+// A verdict that could not be written has been LOST. Reporting success would be
+// exactly the silent loss this file was rewritten to prevent — errcheck found
+// this write unchecked, which is how the test came to exist.
+func TestWriteVerdictReportsAFailedWrite(t *testing.T) {
+	body, err := writeVerdict(failingWriter{}, checkResult{Name: "x", Error: "boom"})
+	if err == nil {
+		t.Fatal("writeVerdict() = nil error on a failing writer; a lost verdict must never read as success")
+	}
+	if body != nil {
+		t.Errorf("writeVerdict() body = %q, want nil when the write failed", body)
+	}
+	if !strings.Contains(err.Error(), "writing the verdict") {
+		t.Errorf("error = %q, want it to name what failed", err)
+	}
+}

@@ -84,7 +84,7 @@ func RegisterChecks() {
 // human-readable line goes to stderr, the same split lab/check uses.
 func run(stdout, stderr io.Writer, registry []check, getenv func(string) string, client *http.Client) error {
 	action := getenv("CHECK_ACTION")
-	fmt.Fprintln(stderr, "registering checks")
+	_, _ = fmt.Fprintln(stderr, "registering checks")
 
 	var fn Function
 	for _, c := range registry {
@@ -100,7 +100,7 @@ func run(stdout, stderr io.Writer, registry []check, getenv func(string) string,
 		return fmt.Errorf("no check named %q is registered", action)
 	}
 
-	fmt.Fprintln(stderr, "performing check: "+action)
+	_, _ = fmt.Fprintln(stderr, "performing check: "+action)
 	raw := fn()
 
 	// Echo the handler's full output to stderr for diagnostics. The verdict
@@ -111,7 +111,7 @@ func run(stdout, stderr io.Writer, registry []check, getenv func(string) string,
 	if err != nil {
 		return fmt.Errorf("check %q returned an unmarshalable result: %w", action, err)
 	}
-	fmt.Fprintln(stderr, "check returned: "+string(diag))
+	_, _ = fmt.Fprintln(stderr, "check returned: "+string(diag))
 
 	result, err := interpret(action, raw)
 	if err != nil {
@@ -125,7 +125,7 @@ func run(stdout, stderr io.Writer, registry []check, getenv func(string) string,
 
 	url := getenv("CHECK_CALLBACK_URL")
 	if url == "" {
-		fmt.Fprintln(stderr, "no CHECK_CALLBACK_URL set; verdict left on stdout only")
+		_, _ = fmt.Fprintln(stderr, "no CHECK_CALLBACK_URL set; verdict left on stdout only")
 		return nil
 	}
 	return deliver(stderr, client, url, body)
@@ -167,7 +167,13 @@ func writeVerdict(w io.Writer, r checkResult) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encoding the verdict: %w", err)
 	}
-	fmt.Fprintln(w, string(body))
+	// This write is CHECKED, unlike the diagnostics on stderr. stdout is the
+	// channel the verdict travels on — lms-task-service reads the Job's log to
+	// learn it — so a failed write here means the result was lost, and reporting
+	// success would be the silent-verdict-loss this file was rewritten to fix.
+	if _, err := fmt.Fprintln(w, string(body)); err != nil {
+		return nil, fmt.Errorf("writing the verdict to stdout: %w", err)
+	}
 	return body, nil
 }
 
@@ -175,12 +181,12 @@ func writeVerdict(w io.Writer, r checkResult) ([]byte, error) {
 // a delivery failure reports an error without discarding a correct result —
 // the original's log.Fatalf threw the answer away.
 func deliver(stderr io.Writer, client *http.Client, url string, body []byte) error {
-	fmt.Fprintln(stderr, "delivering verdict to "+url)
+	_, _ = fmt.Fprintln(stderr, "delivering verdict to "+url)
 	resp, err := client.Post(url, "application/json", bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("delivering the verdict to %s: %w", url, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	// Any 2xx. The original accepted only 200, so a receiver answering 201 or
 	// 202 looked like a failure.
