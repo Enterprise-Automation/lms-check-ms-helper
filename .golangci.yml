@@ -1,0 +1,11 @@
+# Matches lms-data-ms's linter set, so a finding here means the same thing it
+# means there. data-ms's depguard rule is deliberately omitted: it constrains a
+# ctxkeys package that does not exist in this repo, and a rule with no target is
+# dead configuration that looks like a gate.
+version: "2"
+linters:
+  enable:
+    - staticcheck
+    - unused
+    - errcheck
+    - govet
